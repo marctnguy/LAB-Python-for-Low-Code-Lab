@@ -2,7 +2,6 @@
 # ##### LAB | API Calling to ChatGPT
 
 # %%
-%pip install datasets
 
 from datasets import load_dataset
 import requests
@@ -128,7 +127,7 @@ def format_error(function_name, where, error, context=None, suggestion=None):
 import openai
 import json
 
-def call_vision_api(image_base24, prompt):
+def call_vision_api(image_base64, prompt):
     """
     Call ChatGPT Vision API with image and prompt.
     """
@@ -139,7 +138,7 @@ def call_vision_api(image_base24, prompt):
         # Prepare and send the API request
         # model="gpt-4o" is the model that supports vision (seeing images)
         response = client.chat.completions.create(
-            model="gpt-4o",
+            model="gpt-4o-mini",
             messages=[
                 {
                     "role": "user",
@@ -154,7 +153,7 @@ def call_vision_api(image_base24, prompt):
                         {
                             "type": "image_url",
                             "image_url": {
-                                "url": f"data:image/jpeg;base64,{image_base24}"
+                                "url": f"data:image/jpeg;base64,{image_base64}"
                             }
                         }
                     ]
@@ -166,13 +165,15 @@ def call_vision_api(image_base24, prompt):
         raw_response = response.choices[0].message.content
 
     except Exception as e:
-        return format_error(
-            function_name="call_vision_api",
-            where="OpenAI API request or response processing",
-            error=e,
-            context={"model": "gpt-4o"},
-            suggestion="Check API key, network connection, quota, and response format."
-        )
+        raise RuntimeError(
+            format_error(
+                function_name="call_vision_api",
+                where="OpenAI API request or response processing",
+                error=e,
+                context={"model": "gpt-4o-mini"},
+                suggestion="Check API key, network connection, quota, and response format."
+            )
+        ) from e
     
     # Parse JSON output
     # the model sometimes wraps JSON in ```json ``` markdown blocks, so we clean those out before parsing
@@ -182,13 +183,15 @@ def call_vision_api(image_base24, prompt):
         return parsed_response
     except json.JSONDecodeError as e:
         # If JSON parsing fails, return the raw text instead of crashing
-       raise ValueError(format_error(
-        function_name="call_vision_api",
-        where="JSON parsing",
-        error=e,
-        context={"raw_response": raw_response[:200]},
-        suggestion="Make the model return strict JSON only."
-    ))
+       raise ValueError(
+            format_error(
+                function_name="call_vision_api",
+                where="JSON parsing",
+                error=e,
+                context={"raw_response": raw_response[:200]},
+                suggestion="Make the model return strict JSON only."
+            )
+        ) from e
     
 
 
@@ -240,6 +243,20 @@ def get_price_by_category(category):
     min_price, max_price = price_ranges.get(category, (19.99, 99.99))
     return round(random.uniform(min_price, max_price), 2)
 
+def validate_product_row(row):
+    required_fields = [
+        "productDisplayName",
+        "masterCategory",
+        "baseColour",
+        "season",
+        "gender",
+        "image",
+    ]
+
+    missing = [field for field in required_fields if not row.get(field)]
+    if missing:
+        raise ValueError(f"Invalid product data. Missing or empty fields: {missing}")
+
 
 # %% [markdown]
 # I didn't like the idea of setting a false fixed price so I came up with a price by category generator definition
@@ -250,6 +267,7 @@ import time
 NUM_PRODUCTS = 20  
 
 def process_product(idx, row):
+    validate_product_row(row)
     price = get_price_by_category(row["masterCategory"])
     prompt = create_product_listing_prompt(
         product_name=row["productDisplayName"],
@@ -276,13 +294,6 @@ def process_product(idx, row):
             "status": "success"
         }, None
 
-    return None, {
-        "id": idx,
-        "product_name": row["productDisplayName"],
-        "error": "Response was not valid JSON",
-        "raw_response": listing
-    }
-
 def process_batch(products_df, num_products):
     results = []
     errors = []
@@ -295,16 +306,18 @@ def process_batch(products_df, num_products):
             if error:
                 errors.append(error)
         except Exception as e:
-                errors.append(format_error(
+            errors.append(
+                format_error(
                     function_name="process_batch",
                     where=f"Processing product {idx}",
                     error=e,
                     context={
-                    "product_name": row.get("productDisplayName", "Unknown"),
-                    "category": row.get("masterCategory", "Unknown")
-            },
-            suggestion="Check the row data and the upstream functions that build the prompt or call the API."
-    ))
+                        "product_name": row.get("productDisplayName", "Unknown"),
+                        "category": row.get("masterCategory", "Unknown"),
+                    },
+                    suggestion="Check the row data and the upstream functions that build the prompt or call the API.",
+                )
+            )
     return results, errors
 
 def save_results(results, errors):
@@ -331,12 +344,70 @@ def save_results(results, errors):
 
     return results_df, errors_df
 
-results, errors = process_batch(products_df, NUM_PRODUCTS)
-results_df, errors_df = save_results(results, errors)
 
-print("\nDone.")
-print(f"Successful listings: {len(results_df)}")
-print(f"Errors: {len(errors_df)}")
+def main():
+    results, errors = process_batch(products_df, NUM_PRODUCTS)
+    results_df, errors_df = save_results(results, errors)
 
-display(results_df.head())
-display(errors_df.head())
+    print("\nDone.")
+    print(f"Successful listings: {len(results_df)}")
+    print(f"Errors: {len(errors_df)}")
+
+    print(results_df.head())
+    print(errors_df.head())
+
+
+def test_valid_data():
+    print("\nRunning valid data test...")
+    results, errors = process_batch(products_df, 2)
+    print(f"Results: {len(results)}")
+    print(f"Errors: {len(errors)}")
+
+
+def test_invalid_json():
+    print("\nRunning invalid JSON test...")
+    try:
+        bad_response = '{"title": "Missing closing brace"'
+        json.loads(bad_response)
+    except json.JSONDecodeError as e:
+        print("Caught JSONDecodeError as expected")
+        print(e)
+
+
+def test_invalid_product_data():
+    print("\nRunning invalid product test...")
+    bad_row = pd.Series({
+        "productDisplayName": None,
+        "masterCategory": None,
+        "baseColour": None,
+        "season": None,
+        "gender": None,
+        "image": None,
+    })
+
+    try:
+        process_product(0, bad_row)
+    except Exception as e:
+        print("Caught product error as expected")
+        print(e)
+
+
+def test_api_error():
+    print("\nRunning API error test...")
+    try:
+        call_vision_api("invalid_base64", "test prompt")
+    except Exception as e:
+        print("Caught API error as expected")
+        print(e)
+
+
+def run_tests():
+    test_valid_data()
+    test_invalid_json()
+    test_invalid_product_data()
+    test_api_error()
+
+
+if __name__ == "__main__":
+    main()
+    run_tests()
